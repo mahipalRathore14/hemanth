@@ -1,0 +1,759 @@
+rc_metlife-global
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: 11908-metlife-global-rhel9
+  labels:
+    app: 11908-metlife-global-rhel9
+spec:
+  replicas: 40 #here is the configuration for the actual agent always running
+  selector:
+    matchLabels:
+      app: 11908-metlife-global-rhel9
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 20%
+      maxUnavailable: 20%
+  template:
+    metadata:
+      labels:
+        app: 11908-metlife-global-rhel9
+    spec:
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: agentpool
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: 11908-metlife-global-rhel9
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers:
+          - 10.46.48.10
+          - 10.9.167.218
+          - 10.10.61.71
+        searches:
+          - metnet.net
+          - metlife.com
+          - resources.metnet.net 
+          - alico.corp
+      nodeSelector:
+        agentpool: linpool
+      containers:
+      - name: kubepodcreation
+        image: acr11908e1dv01.azurecr.io/docker-linux-agent:__TAG__
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          privileged: true        
+        resources:
+          requests:
+            cpu: "1"
+            memory: "8Gi"
+            ephemeral-storage: "10Gi"
+          limits:
+            cpu: "3"
+            memory: "16Gi"
+            ephemeral-storage: "25Gi"
+        env:
+          - name: AZP_URL
+            valueFrom:
+              secretKeyRef:
+                name: azdevops-metlife-global
+                key: AZP_URL
+          - name: AZP_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: azdevops-metlife-global
+                key: AZP_TOKEN
+          - name: AZP_POOL
+            valueFrom:
+              secretKeyRef:
+                name: azdevops-metlife-global
+                key: AZP_POOL
+        volumeMounts:
+        - mountPath: /var/run/docker.sock
+          name: docker-volume
+      volumes:
+      - name: docker-volume
+        emptyDir: {}
+
+
+
+
+hpa_metlife-global
+
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: 11908-metlife-global-hpa
+  labels:
+    app: 11908-metlife-global-hpa
+spec:
+  minReplicas: 40
+  maxReplicas: 60
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: 11908-metlife-global-rhel9
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 50  
+
+
+
+
+
+
+
+
+azure-docker-image-creation
+
+
+name: ubi9-11908-v1.0.$(Rev:r)
+# Starter pipeline
+
+# Start with a minimal pipeline that you can customize to build and deploy your code.
+# Add steps that build, run tests, deploy, and more:
+# https://aka.ms/yaml
+
+parameters:
+  - name: uploadToACR
+    displayName: Upload Image to ACR
+    type: boolean
+    default: false
+
+variables:
+- group: DevSecOps-AKS-Utilities
+- group: PRISMA_CLOUD
+- name: ScriptPath
+  value: ./Tools/CleanupOfflineBuildAgents.ps1
+- name: MavenSettingsPath
+  value: $(Build.SourcesDirectory)/Docker/maven/settings.xml
+- name: TAG
+  value: $(Build.BuildNumber) 
+- name: UploadImageToACR
+  value: ${{ parameters.uploadToACR }}
+- name: isDevelop 
+  value: $[eq(variables['Build.SourceBranch'], 'refs/heads/develop')]
+- name: isMaster 
+  value: $[eq(variables['Build.SourceBranch'], 'refs/heads/master')]
+
+
+trigger:
+  branches:
+    include:
+    - master
+    - develop
+    
+pool:
+  name: Linux
+
+steps:
+- script: echo Cleanup orphaned builds on aks agent pool!
+  displayName: 'Run an inline script'
+
+- task: PowerShell@2
+  displayName: Configure settings.xml for Maven
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "SettingsPath is set to: $(MavenSettingsPath)"
+      $xml = [xml](Get-Content -Path $(MavenSettingsPath))
+      $node = $xml.settings.servers.server
+
+      $node[0].username = '$(JFrogUsername)'
+      $node[0].password = '$(JFrogPassword)'
+
+      $node[1].username = '$(JFrogUsername)'
+      $node[1].password = '$(JFrogPassword)'
+      $xml.Save("$(MavenSettingsPath)")
+
+- task: colinsalmcorner.colinsalmcorner-buildtasks.replace-tokens-task.ReplaceTokens@1
+  displayName: "Replace Tokens in YAML Files"
+  inputs:
+    sourcePath: 'Kubernetes/'
+    filePattern: '**\*.yaml'
+    tokenRegex: '__(\w+)__'
+
+- task: colinsalmcorner.colinsalmcorner-buildtasks.replace-tokens-task.ReplaceTokens@1
+  displayName: "Replace Tokens in Dockerfile"
+  inputs:
+    sourcePath: 'Docker/'
+    filePattern: 'Dockerfile'
+    tokenRegex: '__(\w+)__'
+
+- task: PowerShell@2
+  displayName: "Copy aks Files to output folder"
+  inputs:
+    targetType: 'inline'
+    script: |
+      # Make output folder and copy all YAML files into it
+      mkdir "$(Build.StagingDirectory)/output"
+      Get-ChildItem -Path $(Build.SourcesDirectory)/Kubernetes/rc_* -Recurse | Copy-Item -Destination "$(Build.StagingDirectory)/output"
+      Get-ChildItem -Path $(Build.SourcesDirectory)/Kubernetes/hpa_* -Recurse | Copy-Item -Destination "$(Build.StagingDirectory)/output"
+
+      # Copy utility files into output folder
+      Copy-Item -Path "$(Build.SourcesDirectory)/Tools/*" -Destination "$(Build.StagingDirectory)/output"
+
+- script: |
+    if [[ -z TWISTLOCK_USER || -z TWISTLOCK_PASS ]]; then
+        echo "##vso[task.logissue type=error] Prisma Cloud credentials are not available."
+        exit 1
+    fi
+
+    echo "Starting to download twistcli"
+    curl --fail -u $(TWISTLOCK_USER):$(TWISTLOCK_PASS) --output ./Docker/twistcli https://us-east1.cloud.twistlock.com/us-2-158288659/api/v1/util/twistcli
+    
+    if [ $? -ne 0 ]; then
+        echo "##vso[task.logissue type=error]Failed to download twistcli"
+        exit 1
+    fi
+  displayName: "Download twistcli"
+
+- task: AzureCLI@2
+  name: Build_image
+  displayName: "Build Image"
+  inputs:
+    azureSubscription: acr11908e1dv01.azurecr.io
+    scriptType: 'pscore'
+    scriptLocation: 'inlineScript'
+    inlineScript: |
+      $TOKEN = $(az acr login --name acr11908e1dv01.azurecr.io --expose-token --output tsv --query accessToken)
+      
+      docker login acr11908e1dv01.azurecr.io -u 00000000-0000-0000-0000-000000000000 -p $TOKEN
+      
+      cd ./Docker
+
+      docker image build --build-arg AUSER=$(AUSER) --build-arg APASS=$(APASS) --file Dockerfile . -t acr11908e1dv01.azurecr.io/docker-linux-agent:$(Build.BuildNumber)
+
+      docker logout
+
+- task: AzureCLI@2
+  name: Push_image
+  condition: and(succeeded(), or(eq(variables['isMaster'], 'true'), eq(variables['isDevelop'], 'true'), eq(variables['UploadImageToACR'], 'true')))
+  displayName: "Push Image"
+  inputs:
+    azureSubscription: acr11908e1dv01.azurecr.io
+    scriptType: 'pscore'
+    scriptLocation: 'inlineScript'
+    inlineScript: |
+      $TOKEN = $(az acr login --name acr11908e1dv01.azurecr.io --expose-token --output tsv --query accessToken)
+      
+      docker login acr11908e1dv01.azurecr.io -u 00000000-0000-0000-0000-000000000000 -p $TOKEN
+      
+      cd ./Docker
+
+      docker push acr11908e1dv01.azurecr.io/docker-linux-agent:$(Build.BuildNumber)   
+
+      docker logout
+      
+- task: PublishBuildArtifacts@1
+  displayName: "Publish Build Artifacts"
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+    ArtifactName: 'drop'
+    publishLocation: 'Container'
+    
+
+
+
+
+
+
+azure-cleanup-aks-offline-builds
+
+
+# Starter pipeline
+# Start with a minimal pipeline that you can customize to build and deploy your code.
+# Add steps that build, run tests, deploy, and more:
+# https://aka.ms/yaml
+
+variables:
+- group: DevSecOps-AKS-Utilities
+- name: CleanupOfflineAgentsScript
+  value: ./Tools/CleanupOfflineBuildAgents.ps1
+- name: CleanupOrphanedPodsScript
+  value: ./Tools/CleanupOrphanedPods.ps1
+- name: MavenSettingsPath
+  value: $(Build.SourcesDirectory)/Docker/maven/settings.xml
+- name: KUBE_CONFIG_PATH
+  value: $(Agent.TempDirectory)/config-$(System.JobId)
+- name: SERVICE_CONNECTION
+  value: acr11908e1dv01.azurecr.io
+- name: RG_NAME
+  value: RG_KUB11908NP01
+- name: CLUSTER_NAME 
+  value: AZAMERES01KUB11908NP01
+schedules:
+- cron: '0 */2 * * *'
+  always: true
+  displayName: Daily midnight build
+  branches:
+    include:
+    - develop
+
+trigger: none
+pr: none    
+
+jobs:
+- job: CleanupJob
+  workspace:
+    clean: all
+  pool:
+    name: Auto-Scaling-Agents-Linux
+
+  steps:
+  - script: echo Cleanup orphaned builds on aks agent pool!
+    displayName: 'Run an inline script'
+
+  - task: KubectlInstaller@0
+    inputs:
+      kubectlVersion: '1.30.0'
+    displayName: "Install Kubectl latest"
+    
+  - task: KubeloginInstaller@0
+    inputs:
+      kubeloginVersion: '0.1.4'
+
+  - task: AzureCLI@2
+    displayName: Cleanup Orphaned Pods 
+    inputs:
+      azureSubscription: 'acr11908e1dv01.azurecr.io'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        echo "Logging into AKS Cluster $CLUSTER_NAME..."
+        az aks get-credentials --resource-group $(RG_NAME) --name $(CLUSTER_NAME) --file $(KUBE_CONFIG_PATH)
+        export KUBECONFIG=$(KUBE_CONFIG_PATH)
+        kubelogin convert-kubeconfig -l azurecli --token-cache-dir $AGENT_DIR --context $CLUSTER_NAME
+
+        echo "Deleting Orphanned Pods..."
+        pods=$(kubectl get pods)
+        while IFS= read -r pod; do
+            if [[ $pod == *"ContainerStatusUnknown"* || $pod == *"Error"* || $pod == *"CrashLoopBackOff"* || $pod == *"Evicted"* || $pod == *"Completed"* ]]; then
+                podSplit1=($pod)
+                kubectl delete pod "${podSplit1[0]}"
+            fi
+        done <<< "$pods"
+  
+  - task: PowerShell@2
+    displayName: Cleanup Offline Builds
+    inputs:
+      filePath: $(CleanupOfflineAgentsScript)
+      arguments: '$(AzToken)'
+
+  
+
+
+
+
+
+start file
+
+
+
+
+
+
+
+
+
+
+
+
+#!/bin/bash
+set -e
+
+if [ -z "$AZP_URL" ]; then
+  echo 1>&2 "error: missing AZP_URL environment variable"
+  exit 1
+fi
+
+if [ -z "$AZP_TOKEN_FILE" ]; then
+  if [ -z "$AZP_TOKEN" ]; then
+    echo 1>&2 "error: missing AZP_TOKEN environment variable"
+    exit 1
+  fi
+
+  AZP_TOKEN_FILE=/azp/.token
+  echo -n $AZP_TOKEN > "$AZP_TOKEN_FILE"
+fi
+
+unset AZP_TOKEN
+
+if [ -n "$AZP_WORK" ]; then
+  mkdir -p "$AZP_WORK"
+fi
+
+#export AGENT_ALLOW_RUNASROOT="0"
+
+cleanup() {
+  if [ -e config.sh ]; then
+    print_header "Cleanup. Removing Azure Pipelines agent..."
+
+    # If the agent has some running jobs, the configuration removal process will fail.
+    # So, give it some time to finish the job.
+    while true; do
+      ./config.sh remove --unattended --auth PAT --token $(cat "$AZP_TOKEN_FILE") && break
+
+      echo "Retrying in 30 seconds..."
+      sleep 30
+    done
+  fi
+}
+
+print_header() {
+  lightcyan='\033[1;36m'
+  nocolor='\033[0m'
+  echo -e "${lightcyan}$1${nocolor}"
+}
+
+# Let the agent ignore the token env variables
+export VSO_AGENT_IGNORE=AZP_TOKEN,AZP_TOKEN_FILE
+
+print_header "1. Determining matching Azure Pipelines agent..."
+
+AZP_AGENT_PACKAGES=$(curl -LsS \
+    -u user:$(cat "$AZP_TOKEN_FILE") \
+    -H 'Accept:application/json;' \
+    "$AZP_URL/_apis/distributedtask/packages/agent?platform=$TARGETARCH&top=1")
+
+AZP_AGENT_PACKAGE_LATEST_URL=$(echo "$AZP_AGENT_PACKAGES" | jq -r '.value[0].downloadUrl')
+
+if [ -z "$AZP_AGENT_PACKAGE_LATEST_URL" -o "$AZP_AGENT_PACKAGE_LATEST_URL" == "null" ]; then
+  echo 1>&2 "error: could not determine a matching Azure Pipelines agent"
+  echo 1>&2 "check that account '$AZP_URL' is correct and the token is valid for that account"
+  exit 1
+fi
+
+print_header "2. Downloading and extracting Azure Pipelines agent..."
+
+curl -LsS $AZP_AGENT_PACKAGE_LATEST_URL | tar -xz & wait $!
+
+source ./env.sh
+
+trap 'cleanup; exit 0' EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+print_header "3. Configuring Azure Pipelines agent..."
+
+./config.sh --unattended \
+  --agent "${AZP_AGENT_NAME:-$(hostname)}" \
+  --url "$AZP_URL" \
+  --auth PAT \
+  --token $(cat "$AZP_TOKEN_FILE") \
+  --pool "${AZP_POOL:-Default}" \
+  --work "${AZP_WORK:-_work}" \
+  --replace \
+  --acceptTeeEula & wait $!
+
+print_header "4. Running Azure Pipelines agent..."
+
+trap 'cleanup; exit 0' EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+chmod +x ./run.sh
+
+# To be aware of TERM and INT signals call run.sh
+# Running it with the --once flag at the end will shut down the agent after the build is executed
+./run.sh --once "$@" & wait $!
+
+
+
+
+
+
+
+
+
+Dockerfile
+
+
+
+
+
+
+
+
+FROM redhat/ubi9
+# To make it easier for build and release pipelines to run apt-get,
+# configure apt to not require confirmation (assume the -y argument by default)
+#RUN echo "yum::Get::Assume-Yes \"true\";" > /etc/apt/apt.conf.d/90assumeyes
+
+# Get arguments for Artifactory Downloads
+ARG AUSER
+ARG APASS
+
+RUN yum update -y
+RUN yum install -y yum-utils jq git wget zip unzip bzip2 nc gettext buildah skopeo podman iputils lsof gcc.x86_64 
+RUN yum install -y gcc-c++* make* procps
+ 
+# Download the Microsoft repository GPG keys & Register the Microsoft repository GPG keys
+RUN curl -sSL https://packages.microsoft.com/keys/microsoft.asc > ./microsoft.asc
+RUN rpm --import ./microsoft.asc
+RUN rpm -Uvh https://packages.microsoft.com/config/rhel/9/packages-microsoft-prod.rpm
+
+
+# Tree pkg
+RUN wget https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/tree-1.8.0-10.el9.x86_64.rpm \
+ && rpm -ivh tree-1.8.0-10.el9.x86_64.rpm 
+
+# Traceroute pkg
+RUN wget https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/traceroute-2.1.0-18.el9.x86_64.rpm  \
+ && rpm -ivh traceroute-2.1.0-18.el9.x86_64.rpm
+
+#RUN yum install -y azure-cli-2.69.0-1.el9.x86_64
+RUN yum install -y azure-cli java-11-openjdk-devel nodejs npm powershell 
+RUN yum install -y dotnet-sdk-8.0 && rm -rf /var/lib/apt/lists/*
+RUN mv /usr/share/dotnet/sdk /usr/lib64/dotnet
+RUN mv /usr/share/dotnet/sdk-manifests /usr/lib64/dotnet
+RUN mv /usr/share/dotnet/templates /usr/lib64/dotnet
+RUN yum install -y python3.11 python3.11-pip python3.11-pyyaml
+#RUN alias python='python3'
+#RUN alias pip='pip3.9'
+
+#Adding MongoDB packages
+COPY  ./Mongodbrepo/mongo.repo /etc/yum.repos.d/
+RUN yum install -y mongodb-org
+
+# Install Gradle
+RUN wget https://services.gradle.org/distributions/gradle-8.3-bin.zip -P /tmp
+RUN unzip -d /opt/gradle /tmp/gradle-8.3-bin.zip
+
+
+# Install OpenShift Client
+RUN wget -q https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/4.14.30/openshift-client-linux.tar.gz
+RUN tar -xzf openshift-client-linux.tar.gz
+RUN cp oc /usr/sbin 
+RUN cp oc /usr/local/bin
+
+#Install Vcluster
+RUN curl -L -o vcluster "https://github.com/loft-sh/vcluster/releases/latest/download/vcluster-linux-amd64" \ 
+  && install -c -m 0755 vcluster /usr/local/bin && rm -f vcluster
+
+
+###### Install Google Chrome ######
+RUN yum install -y libdrm libgbm
+RUN wget https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm 
+RUN wget https://vault.centos.org/centos/7/os/x86_64/Packages/vulkan-1.1.97.0-1.el7.x86_64.rpm 
+RUN wget http://vault.centos.org/centos/7/os/x86_64/Packages/vulkan-filesystem-1.1.97.0-1.el7.noarch.rpm 
+RUN wget https://dl.rockylinux.org/pub/rocky/9/devel/x86_64/os/Packages/x/xorg-x11-font-utils-7.5-53.el9.x86_64.rpm
+RUN rpm -ivh --nodeps xorg-x11-font-utils-7.5-53.el9.x86_64.rpm
+RUN yum install -y fonts-filesystem-1:2.0.5-7.el9.1.noarch urw-base35-gothic-fonts xorg-x11-fonts-Type1 xorg-x11-proto-devel
+RUN yum -y install libX11-devel.x86_64 libXext.x86_64 libwayland-client.x86_64 
+RUN yum -y install vulkan* 
+RUN rpm -ivh --nodeps google-chrome-stable_current_x86_64.rpm
+
+# Test Powershell
+RUN pwsh -c 'Write-Host "Hello World from Powershell"'
+
+# Test Podman
+RUN podman -v
+
+# Create AzDOAgents folder
+RUN mkdir -p /AzDOAgents
+
+
+# Get JDK's and place them into '/AzDOAgents' folder
+RUN wget --http-user=$AUSER --http-password=$APASS https://jfrog-artifactory.metlife.com/artifactory/libs-release-local/com/metlife/OpenJDK/Linux/OpenJDK11U-jdk_x64_linux_hotspot_11.0.15_10.tar.gz -P /AzDOAgents 
+RUN wget --http-user=$AUSER --http-password=$APASS https://jfrog-artifactory.metlife.com/artifactory/libs-release-local/com/metlife/OpenJDK/Linux/OpenJDK11U-jdk_x64_linux_hotspot-11.0.6_10.tar.gz -P /AzDOAgents
+RUN wget --http-user=$AUSER --http-password=$APASS https://jfrog-artifactory.metlife.com/artifactory/libs-release-local/com/metlife/OpenJDK/Linux/OpenJDK17U-jdk_x64_linux_hotspot_17.0.2_8.tar.gz -P /AzDOAgents \
+&& tar -xvf /AzDOAgents/OpenJDK17U-jdk_x64_linux_hotspot_17.0.2_8.tar.gz -C /AzDOAgents
+RUN wget --http-user=$AUSER --http-password=$APASS https://jfrog-artifactory.metlife.com/artifactory/libs-release-local/com/metlife/OpenJDK/Linux/openjdk-21.0.2_linux-x64_bin.tar.gz -P /AzDOAgents \
+&& tar -xvf /AzDOAgents/openjdk-21.0.2_linux-x64_bin.tar.gz -C /AzDOAgents
+RUN wget --http-user=$AUSER --http-password=$APASS https://jfrog-artifactory.metlife.com/artifactory/libs-release-local/com/metlife/OpenJDK/Linux/openlogic-openjdk-8u292-b10-linux-x64.tar.gz -P /AzDOAgents
+RUN wget --http-user=$AUSER --http-password=$APASS https://jfrog-artifactory.metlife.com/artifactory/libs-release-local/com/metlife/OpenJDK/Linux/openlogic-openjdk-8u432-b06-linux-x64.tar.gz -P /AzDOAgents
+
+# Adding Argo packages
+RUN wget --http-user=$AUSER --http-password=$APASS https://jfrog-artifactory.metlife.com/artifactory/ext-release-local/autoscalingagents/kubectl-argo-rollouts/1.7.2/kubectl-argo-rollouts -P /usr/local/bin
+RUN chmod +x /usr/local/bin/kubectl-argo-rollouts
+
+# Download and untar Maven3.8.8 folder
+RUN wget --http-user=$AUSER --http-password=$APASS https://jfrog-artifactory.metlife.com/artifactory/libs-release-local/com/metlife/maven/apache-maven-3.8.8.tar.gz -P /tmp \
+  && tar -xvf /tmp/apache-maven-3.8.8.tar.gz -C /AzDOAgents 
+
+# Copy Maven Folder
+RUN chmod -R 777 /AzDOAgents/apache-maven-3.8.8
+
+
+# Copy UDClient Files
+RUN mkdir -p /AzDOAgents/udclient
+COPY ./udclient/* /AzDOAgents/udclient
+RUN chmod -R 777 /AzDOAgents/udclient
+
+# Copy resolv.conf File
+COPY ./networks/resolv.conf /etc
+
+# Can be 'linux-x64', 'linux-arm64', 'linux-arm', 'rhel.6-x64'.
+ENV TARGETARCH=linux-x64
+ENV JAVA_HOME /usr/lib/jvm/java-11-openjdk
+ENV PATH $JAVA_HOME/bin:$PATH
+ENV PATH /opt/gradle/gradle-8.3/bin:$PATH
+ENV JAVA_HOME_11_X64 /usr/lib/jvm/java-11-openjdk
+ENV JAVA_HOME_8_X64 /usr/lib/jvm/java
+ENV JAVA_HOME_17_X64 /AzDOAgents/jdk-17.0.2+8/bin/java
+ENV JAVA_HOME_21_X64 /AzDOAgents/jdk-21.0.2/bin/java
+ENV LANG en_US.utf-8
+ENV M2_HOME=/AzDOAgents/apache-maven-3.8.8
+ENV MAVEN_HOME=/AzDOAgents/apache-maven-3.8.8
+ENV PATH /AzDOAgents/apache-maven-3.8.8/bin:$PATH
+ENV BASE_IMAGE_VERSION=__TAG__
+ENV Agent_OSVersion=RHEL9.5
+
+# Expose Port 443 in container
+EXPOSE 443
+
+WORKDIR /azp
+
+
+#Python task folder setup
+RUN  mkdir -p -m 755  /azp/_work/_tool/Python/3.11.5/x64/
+COPY ./python/x64.complete /azp/_work/_tool/Python/3.11.5/
+RUN ln -s /usr/bin/python3.11 /azp/_work/_tool/Python/3.11.5/x64/python3.11 \
+  && ln -s /usr/bin/python3.11 /azp/_work/_tool/Python/3.11.5/x64/python3 \
+  && ln -s /usr/bin/python3.11 /azp/_work/_tool/Python/3.11.5/x64/python \
+  && ln -s /usr/bin/pydoc3.11 /azp/_work/_tool/Python/3.11.5/x64/pydoc3 \
+  && ln -s /usr/bin/pydoc3.11 /azp/_work/_tool/Python/3.11.5/x64/pydoc3.11 \
+  && ln -s /usr/bin/pydoc3.11 /azp/_work/_tool/Python/3.11.5/x64/pydoc \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.11.5/x64/pip3.11 \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.11.5/x64/pip3 \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.11.5/x64/pip \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.11.5/x64/pip-3
+  
+#Python task folder setup
+RUN  mkdir -p -m 755  /azp/_work/_tool/Python/3.11.11/x64/
+COPY ./python/x64.complete /azp/_work/_tool/Python/3.11.11/
+RUN ln -s /usr/bin/python3.11 /azp/_work/_tool/Python/3.11.11/x64/python3.11 \
+  && ln -s /usr/bin/python3.11 /azp/_work/_tool/Python/3.11.11/x64/python3 \
+  && ln -s /usr/bin/python3.11 /azp/_work/_tool/Python/3.11.11/x64/python \
+  && ln -s /usr/bin/pydoc3.11 /azp/_work/_tool/Python/3.11.11/x64/pydoc3 \
+  && ln -s /usr/bin/pydoc3.11 /azp/_work/_tool/Python/3.11.11/x64/pydoc3.11 \
+  && ln -s /usr/bin/pydoc3.11 /azp/_work/_tool/Python/3.11.11/x64/pydoc \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.11.11/x64/pip3.11 \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.11.11/x64/pip3 \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.11.11/x64/pip \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.11.11/x64/pip-3
+
+#Python task folder setup
+RUN  mkdir -p -m 755  /azp/_work/_tool/Python/3.13/x64/
+COPY ./python/x64.complete /azp/_work/_tool/Python/3.13/
+RUN ln -s /usr/bin/python3.11 /azp/_work/_tool/Python/3.13/x64/python3.13 \
+  && ln -s /usr/bin/python3.11 /azp/_work/_tool/Python/3.13/x64/python3 \
+  && ln -s /usr/bin/python3.11 /azp/_work/_tool/Python/3.13/x64/python \
+  && ln -s /usr/bin/pydoc3.11 /azp/_work/_tool/Python/3.13/x64/pydoc3 \
+  && ln -s /usr/bin/pydoc3.11 /azp/_work/_tool/Python/3.13/x64/pydoc3.13 \
+  && ln -s /usr/bin/pydoc3.11 /azp/_work/_tool/Python/3.13/x64/pydoc \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.13/x64/pip3.13 \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.13/x64/pip3 \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.13/x64/pip \
+  && ln -s /usr/bin/pip3.11 /azp/_work/_tool/Python/3.13/x64/pip-3
+
+# Creating link file to python3.11
+RUN unlink /usr/bin/python3; ln -s /etc/alternatives/python3 /usr/bin/python3
+RUN unlink /etc/alternatives/python3;ln -s /usr/bin/python3.11 /etc/alternatives/python3
+
+# Adding Non-root user
+ARG USERNAME=azdouser
+ARG USER_UID=1000
+ARG USER_GID=$USER_UID
+RUN yum install -y sudo
+RUN groupadd --gid $USER_GID $USERNAME \
+    && useradd --uid $USER_UID --gid $USER_GID -m $USERNAME 
+RUN echo "azdouser ALL=(ALL)       NOPASSWD: ALL" >> /etc/sudoers
+RUN chown -R azdouser /opt
+RUN chown -R azdouser  /azp/_work/
+RUN chown -R azdouser /AzDOAgents
+
+
+# Copy Docker/Podman alias
+COPY ./podman/.bashrc_aliases ./../home/azdouser/
+COPY ./podman/.bashrc ./../home/azdouser/
+RUN ln -s /usr/bin/podman /usr/local/bin/docker
+
+# Python setup
+RUN mkdir -p /home/azdouser/.pip
+COPY ./python/pip.conf /home/azdouser/.pip
+#RUN python3 -m ensurepip --upgrade
+
+ENV SBT_CREDENTIALS=/home/azdouser/.sbt/.credentials
+
+
+# Copy settings.xml file to maven folders
+RUN mkdir -p /etc/maven
+COPY ./maven/settings.xml ./../etc/maven/
+RUN mkdir -p /home/azdouser/.m2
+COPY ./maven/settings.xml /home/azdouser/.m2
+
+# Copy npm config file
+COPY ./npm/.npmrc ./../home/azdouser/
+
+# Copy yarn config file
+COPY ./yarn/.yarnrc.yml ./../home/azdouser/
+
+# Install SBT and Copy SBT config files
+# remove old Bintray repo file
+RUN rm -f /etc/yum.repos.d/bintray-rpm.repo
+RUN curl -L https://www.scala-sbt.org/sbt-rpm.repo > sbt-rpm.repo
+RUN mv sbt-rpm.repo /etc/yum.repos.d/
+RUN yum install -y sbt \
+ && mkdir -p /home/azdouser/.sbt
+COPY ./sbt/.credentials ./../home/azdouser/.sbt
+COPY ./sbt/repositories ./../home/azdouser/.sbt
+
+# Copy NuGet.config file to .NuGet folder of image
+RUN mkdir -p /home/azdouser/.nuget/NuGet
+COPY ./nuget/NuGet.Config ./../home/azdouser/.nuget/NuGet
+
+# Setup gradle directory and files onto image
+COPY ./gradle/gradle.sh /etc/profile.d/
+RUN mkdir -p /home/azdouser/.gradle
+COPY ./gradle/gradle.properties ./../home/azdouser/.gradle
+
+# Copy OpenShift Certificate *** Expiration Date: April 30, 2039 ***
+RUN mkdir -p /AzDOAgents/OpenShift-Cluster-Cert/
+COPY ./OpenShift/metliferoot.pem /AzDOAgents/OpenShift-Cluster-Cert
+RUN mkdir -p /etc/containers/certs.d/quay.metlife.com/
+RUN cp /AzDOAgents/OpenShift-Cluster-Cert/metliferoot.pem /etc/containers/certs.d/quay.metlife.com/metliferoot.crt
+
+# Cleanup /tmp folder
+RUN rm -r /tmp/gradle-8.3-bin.zip
+RUN rm -r /tmp/apache-maven-3.8.8.tar.gz
+
+#Changing home directory ownership
+RUN sudo chown -R azdouser /home/azdouser/
+
+# Adding twistcli to the agent
+COPY --chmod=0755 ./twistcli /usr/local/bin/twistcli
+
+
+
+# Copy start.sh file into the working folder of image
+COPY ./start.sh ./
+RUN chmod +x start.sh
+RUN chown azdouser ./
+USER azdouser
+ENTRYPOINT ["./start.sh"]
+
+
+
+# docker build -t dockerazdoagent:latest .
+# docker run -itd -e AZP_URL=https://dev.azure.com/MetLife-US-POC -e AZP_TOKEN=********* -e AZP_AGENT_NAME=dockerAgent -e AZP_POOL=DO_NOT_USE docker-linux-agent:ubi8-11908-v1.0
+
+
+
+
+
+
+
+
